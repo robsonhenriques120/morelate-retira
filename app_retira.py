@@ -71,7 +71,6 @@ def conectar_planilha_retira():
     planilha = cliente.open_by_key("1I3V8UxkeQyP1tO7TZIVbQk7HQrxv-FSsz5l3ChCMsV4")
     abas_existentes = [aba.title for aba in planilha.worksheets()]
     
-    # Aba dedicada ao novo formato (CNS_253_01)
     if "Retira_Pedidos_253" not in abas_existentes:
         aba_conf = planilha.add_worksheet(title="Retira_Pedidos_253", rows="3000", cols="12")
         aba_conf.append_row([
@@ -117,9 +116,9 @@ def processar_csv_253(arquivo_csv):
     df["Status_Limpo"] = df["Status"].fillna("").apply(remover_acentos).str.upper().str.strip()
     df = df[~df["Status_Limpo"].str.contains("CANCELAD", na=False)].copy()
     
-    # 3. Filtra apenas Balcão/Retira (onde MotoBoy/Motorista está vazio)
-    df["MotoBoy_Limpo"] = df["MotoBoy"].fillna("").str.strip()
-    df = df[df["MotoBoy_Limpo"] == ""].copy()
+    # 3. Filtra apenas RETIRA e BALCAO na coluna MotoBoy (que guarda o transportador no relatório 253)
+    df["MotoBoy_Limpo"] = df["MotoBoy"].fillna("").apply(remover_acentos).str.upper().str.strip()
+    df = df[df["MotoBoy_Limpo"].str.contains("RETIRA|BALCAO", na=False)].copy()
     
     if df.empty:
         return pd.DataFrame()
@@ -191,7 +190,6 @@ with st.sidebar:
                 if df_novo.empty:
                     st.warning("⚠️ Nenhum pedido ativo de Retira/Balcão encontrado neste arquivo.")
                 else:
-                    # Atualiza status de pedidos que estavam em separação e agora ficaram prontos
                     if not df_conf.empty:
                         df_conf["Requisicao"] = df_conf["Requisicao"].astype(str).str.strip()
                         novas_reqs = set(df_novo["Requisicao"])
@@ -304,7 +302,7 @@ with tab_baixa:
         if escolha != "Selecione o pedido...":
             parte_req, _, resto = escolha.partition(" - ")
             req_final = parte_req.strip()
-            cliente_final = resto.partition(" (NF:")[0].strip()
+            cliente_final = resto.partition(" (NF:").strip()
         else:
             req_final = req_manual.strip()
             cliente_final = "Informado Manualmente"
