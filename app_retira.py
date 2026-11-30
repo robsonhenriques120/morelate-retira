@@ -62,10 +62,8 @@ st.markdown("""
 # --- CONEXÃO GOOGLE SHEETS ---
 @st.cache_resource
 def conectar_planilha_retira():
-    escopos = [
-        "https://googleapis.com",
-        "https://googleapis.com"
-    ]
+    escopos = gspread.auth.DEFAULT_SCOPES
+    
     credenciais_dict = dict(st.secrets["connections"]["gsheets"])
     creds = Credentials.from_service_account_info(credenciais_dict, scopes=escopos)
     cliente = gspread.authorize(creds)
