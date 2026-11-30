@@ -5,6 +5,8 @@ from google.oauth2.service_account import Credentials
 import pandas as pd
 from datetime import datetime
 from zoneinfo import ZoneInfo
+import io
+import unicodedata
 
 st.set_page_config(
     page_title="Morelate - Controle de Retira",
@@ -95,32 +97,63 @@ def carregar_dados(_aba_conf, _aba_baixas):
     df_b = pd.DataFrame(_aba_baixas.get_all_records())
     return df_c, df_b
 
+def remover_acentos(texto):
+    return ''.join(c for c in unicodedata.normalize('NFD', str(texto)) if unicodedata.category(c) != 'Mn')
+
 def processar_csv_jacsys(arquivo_csv):
-    # Detecta automaticamente se o CSV usa ';' ou ',' e limpa espaços nos nomes das colunas
-    df = pd.read_csv(arquivo_csv, sep=None, engine="python", encoding="latin1", dtype=str)
-    df.columns = df.columns.str.strip().str.replace('"', '')
+    conteudo_bytes = arquivo_csv.getvalue()
+    texto = conteudo_bytes.decode("latin1", errors="ignore")
+    linhas = texto.splitlines()
     
-    # Procura a coluna de Requisição mesmo se vier sem acento (Requisicao ou Requisição)
+    linha_cabecalho = 0
+    for i, linha in enumerate(linhas[:15]):
+        if "requisi" in remover_acentos(linha).lower():
+            linha_cabecalho = i
+            break
+            
+    separador = ";" if linhas[linha_cabecalho].count(";") >= linhas[linha_cabecalho].count(",") else ","
+    
+    df = pd.read_csv(io.StringIO(texto), sep=separador, skiprows=linha_cabecalho, dtype=str)
+    df.columns = [remover_acentos(c).strip().replace('"', '') for c in df.columns]
+    
     col_req = next((c for c in df.columns if "requisi" in c.lower()), None)
     if not col_req:
-        raise ValueError(f"Coluna Requisição não encontrada. Colunas no arquivo: {list(df.columns)}")
+        raise ValueError(f"Não achei a coluna Requisição. Colunas lidas: {list(df.columns)}")
 
     df = df.dropna(subset=[col_req]).copy()
     df[col_req] = df[col_req].str.strip()
     df = df[df[col_req].str.isdigit()]
     
-    df["Transportador"] = df["Transportador"].fillna("").str.strip()
-    df = df[df["Transportador"].str.contains("RETIRA|BALCAO", case=False, na=False)]
+    # Procura coluna que comece com 'transp' (ex: Transportador, Transportadora, Transp.)
+    col_transp = next((c for c in df.columns if "transp" in c.lower()), None)
+    if col_transp:
+        df["Transp_Limpo"] = df[col_transp].fillna("").apply(remover_acentos).str.upper().str.strip()
+        df_filtrado = df[df["Transp_Limpo"].str.contains("RETIRA|BALCAO", na=False)].copy()
+        if df_filtrado.empty and not df.empty:
+            exemplos = df[col_transp].dropna().unique()[:5]
+            raise ValueError(f"Li {len(df)} pedidos, mas nenhum tinha 'RETIRA' ou 'BALCAO' na coluna '{col_transp}'. Exemplos encontrados: {list(exemplos)}")
+        df = df_filtrado
+        valor_transp = df[col_transp].fillna("").str.strip()
+    else:
+        # Se não existir coluna de transportador, avisa quais colunas existem no CSV
+        raise ValueError(f"Coluna de Transportador não encontrada. Colunas no seu CSV: {list(df.columns)}")
+
     df = df.drop_duplicates(subset=[col_req], keep="first")
     
+    col_dt = next((c for c in df.columns if "cadastro" in c.lower() or "data" in c.lower()), None)
+    col_cli = next((c for c in df.columns if "cliente" in c.lower() or "razao" in c.lower()), None)
+    col_vlr = next((c for c in df.columns if "vlr" in c.lower() or "total" in c.lower() or "valor" in c.lower()), None)
+    col_conf = next((c for c in df.columns if "conferente" in c.lower()), None)
+    col_fim = next((c for c in df.columns if "fim" in c.lower()), None)
+
     return pd.DataFrame({
         "Requisicao": df[col_req],
-        "Dt_Cadastro": df.get("Dt.Cadastro", pd.Series("", index=df.index)).fillna("").str.strip(),
-        "Cliente": df.get("Cliente", pd.Series("", index=df.index)).fillna("").str.strip(),
-        "Transportador": df["Transportador"],
-        "Valor": df.get("Vlr.Total", pd.Series("0,00", index=df.index)).fillna("0,00").str.strip(),
-        "Conferente": df.get("Conferente", pd.Series("", index=df.index)).fillna("").str.strip(),
-        "Fim_Conferencia": df.get("Fim Conf.", pd.Series("", index=df.index)).fillna("").str.strip()
+        "Dt_Cadastro": df[col_dt].fillna("").str.strip() if col_dt else "",
+        "Cliente": df[col_cli].fillna("").str.strip() if col_cli else "",
+        "Transportador": valor_transp.loc[df.index],
+        "Valor": df[col_vlr].fillna("0,00").str.strip() if col_vlr else "0,00",
+        "Conferente": df[col_conf].fillna("").str.strip() if col_conf else "",
+        "Fim_Conferencia": df[col_fim].fillna("").str.strip() if col_fim else ""
     })
 
 # --- CABEÇALHO ---
@@ -150,18 +183,21 @@ with st.sidebar:
         if st.button("🚀 Carregar Planilha no Painel", use_container_width=True):
             try:
                 df_novo = processar_csv_jacsys(arquivo_csv)
-                reqs_existentes = set(df_conf["Requisicao"].astype(str).str.strip()) if not df_conf.empty else set()
-                df_inserir = df_novo[~df_novo["Requisicao"].isin(reqs_existentes)].copy()
-                
-                if not df_inserir.empty:
-                    agora_imp = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
-                    df_inserir["Data_Importacao"] = agora_imp
-                    aba_conf.append_rows(df_inserir.values.tolist())
-                    st.success(f"✅ {len(df_inserir)} novos pedidos carregados!")
-                    st.cache_data.clear()
-                    st.rerun()
+                if df_novo.empty:
+                    st.warning("⚠️ O arquivo foi lido, mas não há pedidos válidos de Retira/Balcão nele.")
                 else:
-                    st.warning("⚠️ Todos os pedidos desse arquivo já foram importados.")
+                    reqs_existentes = set(df_conf["Requisicao"].astype(str).str.strip()) if not df_conf.empty else set()
+                    df_inserir = df_novo[~df_novo["Requisicao"].isin(reqs_existentes)].copy()
+                    
+                    if not df_inserir.empty:
+                        agora_imp = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
+                        df_inserir["Data_Importacao"] = agora_imp
+                        aba_conf.append_rows(df_inserir.values.tolist())
+                        st.success(f"✅ {len(df_inserir)} novos pedidos carregados!")
+                        st.cache_data.clear()
+                        st.rerun()
+                    else:
+                        st.info("ℹ️ Todos os pedidos desse arquivo já estão na planilha.")
             except Exception as e:
                 st.error(f"Erro ao ler CSV: {e}")
 
@@ -178,7 +214,7 @@ tab_painel, tab_baixa, tab_historico = st.tabs([
 ])
 
 with tab_painel:
-    col_m1, col_m2, col_b = st.columns([2, 2, 1])
+    col_m1, col_m2, col_b = st.columns()
     with col_m1:
         st.metric("📦 Pedidos Prontos Aguardando Cliente", len(df_pendentes))
     with col_m2:
@@ -224,8 +260,8 @@ with tab_baixa:
 
     if st.button("✅ Confirmar Entrega ao Cliente", use_container_width=True, disabled=st.session_state.enviando_retira):
         if escolha != "Selecione o pedido...":
-            req_final = escolha.split(" - ")[0].strip()
-            cliente_final = escolha.split(" - ", 1)[1].strip()
+            req_final = escolha.split(" - ").strip()
+            cliente_final = escolha.split(" - ", 1).strip()
         else:
             req_final = req_manual.strip()
             cliente_final = "Informado Manualmente"
