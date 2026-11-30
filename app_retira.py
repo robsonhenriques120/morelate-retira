@@ -124,7 +124,6 @@ def processar_csv_jacsys(arquivo_csv):
     df[col_req] = df[col_req].str.strip()
     df = df[df[col_req].str.isdigit()]
     
-    # Procura coluna que comece com 'transp' (ex: Transportador, Transportadora, Transp.)
     col_transp = next((c for c in df.columns if "transp" in c.lower()), None)
     if col_transp:
         df["Transp_Limpo"] = df[col_transp].fillna("").apply(remover_acentos).str.upper().str.strip()
@@ -135,7 +134,6 @@ def processar_csv_jacsys(arquivo_csv):
         df = df_filtrado
         valor_transp = df[col_transp].fillna("").str.strip()
     else:
-        # Se não existir coluna de transportador, avisa quais colunas existem no CSV
         raise ValueError(f"Coluna de Transportador não encontrada. Colunas no seu CSV: {list(df.columns)}")
 
     df = df.drop_duplicates(subset=[col_req], keep="first")
@@ -214,7 +212,7 @@ tab_painel, tab_baixa, tab_historico = st.tabs([
 ])
 
 with tab_painel:
-    col_m1, col_m2, col_b = st.columns()
+    col_m1, col_m2, col_b = st.columns(3)
     with col_m1:
         st.metric("📦 Pedidos Prontos Aguardando Cliente", len(df_pendentes))
     with col_m2:
@@ -260,8 +258,9 @@ with tab_baixa:
 
     if st.button("✅ Confirmar Entrega ao Cliente", use_container_width=True, disabled=st.session_state.enviando_retira):
         if escolha != "Selecione o pedido...":
-            req_final = escolha.split(" - ").strip()
-            cliente_final = escolha.split(" - ", 1).strip()
+            parte_req, _, parte_cli = escolha.partition(" - ")
+            req_final = parte_req.strip()
+            cliente_final = parte_cli.strip()
         else:
             req_final = req_manual.strip()
             cliente_final = "Informado Manualmente"
@@ -272,7 +271,8 @@ with tab_baixa:
             st.session_state.enviando_retira = True
             try:
                 with st.spinner("Registrando retirada..."):
-                    reqs_ja_baixadas = [str(r).strip() for r in aba_baixas.col_values(2)[1:]]
+                    todas_baixas = aba_baixas.get_all_records()
+                    reqs_ja_baixadas = [str(linha.get("Requisicao", "")).strip() for linha in todas_baixas]
                     if req_final in reqs_ja_baixadas:
                         st.warning(f"⚠️ A Requisição {req_final} já foi baixada anteriormente!")
                     else:
