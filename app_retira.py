@@ -1,5 +1,4 @@
 
-
 import streamlit as st
 import gspread
 from google.oauth2.service_account import Credentials
@@ -63,7 +62,6 @@ st.markdown("""
 @st.cache_resource
 def conectar_planilha_retira():
     escopos = gspread.auth.DEFAULT_SCOPES
-    
     credenciais_dict = dict(st.secrets["connections"]["gsheets"])
     creds = Credentials.from_service_account_info(credenciais_dict, scopes=escopos)
     cliente = gspread.authorize(creds)
@@ -98,23 +96,31 @@ def carregar_dados(_aba_conf, _aba_baixas):
     return df_c, df_b
 
 def processar_csv_jacsys(arquivo_csv):
-    df = pd.read_csv(arquivo_csv, sep=";", encoding="latin1", dtype=str)
-    df = df.dropna(subset=["Requisição"]).copy()
-    df["Requisição"] = df["Requisição"].str.strip()
-    df = df[df["Requisição"].str.isdigit()]
+    # Detecta automaticamente se o CSV usa ';' ou ',' e limpa espaços nos nomes das colunas
+    df = pd.read_csv(arquivo_csv, sep=None, engine="python", encoding="latin1", dtype=str)
+    df.columns = df.columns.str.strip().str.replace('"', '')
+    
+    # Procura a coluna de Requisição mesmo se vier sem acento (Requisicao ou Requisição)
+    col_req = next((c for c in df.columns if "requisi" in c.lower()), None)
+    if not col_req:
+        raise ValueError(f"Coluna Requisição não encontrada. Colunas no arquivo: {list(df.columns)}")
+
+    df = df.dropna(subset=[col_req]).copy()
+    df[col_req] = df[col_req].str.strip()
+    df = df[df[col_req].str.isdigit()]
     
     df["Transportador"] = df["Transportador"].fillna("").str.strip()
     df = df[df["Transportador"].str.contains("RETIRA|BALCAO", case=False, na=False)]
-    df = df.drop_duplicates(subset=["Requisição"], keep="first")
+    df = df.drop_duplicates(subset=[col_req], keep="first")
     
     return pd.DataFrame({
-        "Requisicao": df["Requisição"],
-        "Dt_Cadastro": df["Dt.Cadastro"].fillna("").str.strip(),
-        "Cliente": df["Cliente"].fillna("").str.strip(),
+        "Requisicao": df[col_req],
+        "Dt_Cadastro": df.get("Dt.Cadastro", pd.Series("", index=df.index)).fillna("").str.strip(),
+        "Cliente": df.get("Cliente", pd.Series("", index=df.index)).fillna("").str.strip(),
         "Transportador": df["Transportador"],
-        "Valor": df["Vlr.Total"].fillna("0,00").str.strip(),
-        "Conferente": df["Conferente"].fillna("").str.strip(),
-        "Fim_Conferencia": df["Fim Conf."].fillna("").str.strip()
+        "Valor": df.get("Vlr.Total", pd.Series("0,00", index=df.index)).fillna("0,00").str.strip(),
+        "Conferente": df.get("Conferente", pd.Series("", index=df.index)).fillna("").str.strip(),
+        "Fim_Conferencia": df.get("Fim Conf.", pd.Series("", index=df.index)).fillna("").str.strip()
     })
 
 # --- CABEÇALHO ---
