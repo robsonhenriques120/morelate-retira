@@ -1,4 +1,3 @@
-
 import streamlit as st
 import gspread
 from google.oauth2.service_account import Credentials
@@ -103,55 +102,30 @@ def remover_acentos(texto):
 def processar_csv_jacsys(arquivo_csv):
     conteudo_bytes = arquivo_csv.getvalue()
     texto = conteudo_bytes.decode("latin1", errors="ignore")
-    linhas = texto.splitlines()
     
-    linha_cabecalho = 0
-    for i, linha in enumerate(linhas[:15]):
-        if "requisi" in remover_acentos(linha).lower():
-            linha_cabecalho = i
-            break
-            
-    separador = ";" if linhas[linha_cabecalho].count(";") >= linhas[linha_cabecalho].count(",") else ","
-    
-    df = pd.read_csv(io.StringIO(texto), sep=separador, skiprows=linha_cabecalho, dtype=str)
+    df = pd.read_csv(io.StringIO(texto), sep=";", dtype=str)
     df.columns = [remover_acentos(c).strip().replace('"', '') for c in df.columns]
     
-    col_req = next((c for c in df.columns if "requisi" in c.lower()), None)
-    if not col_req:
-        raise ValueError(f"Não achei a coluna Requisição. Colunas lidas: {list(df.columns)}")
-
-    df = df.dropna(subset=[col_req]).copy()
-    df[col_req] = df[col_req].str.strip()
-    df = df[df[col_req].str.isdigit()]
+    # Remove linhas vazias e a linha de total do rodapé
+    df = df.dropna(subset=["Requisicao"]).copy()
+    df["Requisicao"] = df["Requisicao"].str.strip()
+    df = df[df["Requisicao"].str.isdigit()]
     
-    col_transp = next((c for c in df.columns if "transp" in c.lower()), None)
-    if col_transp:
-        df["Transp_Limpo"] = df[col_transp].fillna("").apply(remover_acentos).str.upper().str.strip()
-        df_filtrado = df[df["Transp_Limpo"].str.contains("RETIRA|BALCAO", na=False)].copy()
-        if df_filtrado.empty and not df.empty:
-            exemplos = df[col_transp].dropna().unique()[:5]
-            raise ValueError(f"Li {len(df)} pedidos, mas nenhum tinha 'RETIRA' ou 'BALCAO' na coluna '{col_transp}'. Exemplos encontrados: {list(exemplos)}")
-        df = df_filtrado
-        valor_transp = df[col_transp].fillna("").str.strip()
-    else:
-        raise ValueError(f"Coluna de Transportador não encontrada. Colunas no seu CSV: {list(df.columns)}")
-
-    df = df.drop_duplicates(subset=[col_req], keep="first")
+    # Filtra EXCLUSIVAMENTE RETIRA e BALCAO (descarta carros e motoboy próprio)
+    df["Transp_Limpo"] = df["Transportador"].fillna("").apply(remover_acentos).str.upper().str.strip()
+    df = df[df["Transp_Limpo"].str.contains("RETIRA|BALCAO", na=False)].copy()
     
-    col_dt = next((c for c in df.columns if "cadastro" in c.lower() or "data" in c.lower()), None)
-    col_cli = next((c for c in df.columns if "cliente" in c.lower() or "razao" in c.lower()), None)
-    col_vlr = next((c for c in df.columns if "vlr" in c.lower() or "total" in c.lower() or "valor" in c.lower()), None)
-    col_conf = next((c for c in df.columns if "conferente" in c.lower()), None)
-    col_fim = next((c for c in df.columns if "fim" in c.lower()), None)
-
+    # Remove duplicidades geradas por vários separadores de piso
+    df = df.drop_duplicates(subset=["Requisicao"], keep="first")
+    
     return pd.DataFrame({
-        "Requisicao": df[col_req],
-        "Dt_Cadastro": df[col_dt].fillna("").str.strip() if col_dt else "",
-        "Cliente": df[col_cli].fillna("").str.strip() if col_cli else "",
-        "Transportador": valor_transp.loc[df.index],
-        "Valor": df[col_vlr].fillna("0,00").str.strip() if col_vlr else "0,00",
-        "Conferente": df[col_conf].fillna("").str.strip() if col_conf else "",
-        "Fim_Conferencia": df[col_fim].fillna("").str.strip() if col_fim else ""
+        "Requisicao": df["Requisicao"],
+        "Dt_Cadastro": df["Dt.Cadastro"].fillna("").str.strip(),
+        "Cliente": df["Cliente"].fillna("").str.strip(),
+        "Transportador": df["Transportador"].fillna("").str.strip(),
+        "Valor": df["Total"].fillna("0,00").str.strip(),
+        "Conferente": df["Conferente"].fillna("").str.strip(),
+        "Fim_Conferencia": df["Fim Conf."].fillna("").str.strip()
     })
 
 # --- CABEÇALHO ---
@@ -168,34 +142,31 @@ df_conf, df_baixas = carregar_dados(aba_conf, aba_baixas)
 if not df_conf.empty:
     df_conf["Requisicao"] = df_conf["Requisicao"].astype(str).str.strip()
     reqs_baixadas = set(df_baixas["Requisicao"].astype(str).str.strip()) if not df_baixas.empty else set()
-    df_pendentes = df_conf[~df_conf["Requisicao"].isin(reqs_baixadas)].copy()
+    df_pendentes = df_conf[~df_conf["Requisicao"].isin(reqs_baixadas)].iloc[::-1].copy()
 else:
     df_pendentes = pd.DataFrame()
 
 # --- BARRA LATERAL (UPLOAD JACSYS) ---
 with st.sidebar:
     st.header("📥 Alimentar Pedidos (Jacsys)")
-    arquivo_csv = st.file_uploader("Selecione o CSV (cns_251_01):", type=["csv"])
+    arquivo_csv = st.file_uploader("Selecione o CSV (CNS_251_01):", type=["csv"])
     
     if arquivo_csv is not None:
         if st.button("🚀 Carregar Planilha no Painel", use_container_width=True):
             try:
                 df_novo = processar_csv_jacsys(arquivo_csv)
-                if df_novo.empty:
-                    st.warning("⚠️ O arquivo foi lido, mas não há pedidos válidos de Retira/Balcão nele.")
+                reqs_existentes = set(df_conf["Requisicao"].astype(str).str.strip()) if not df_conf.empty else set()
+                df_inserir = df_novo[~df_novo["Requisicao"].isin(reqs_existentes)].copy()
+                
+                if not df_inserir.empty:
+                    agora_imp = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
+                    df_inserir["Data_Importacao"] = agora_imp
+                    aba_conf.append_rows(df_inserir.values.tolist())
+                    st.success(f"✅ {len(df_inserir)} novos pedidos carregados!")
+                    st.cache_data.clear()
+                    st.rerun()
                 else:
-                    reqs_existentes = set(df_conf["Requisicao"].astype(str).str.strip()) if not df_conf.empty else set()
-                    df_inserir = df_novo[~df_novo["Requisicao"].isin(reqs_existentes)].copy()
-                    
-                    if not df_inserir.empty:
-                        agora_imp = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
-                        df_inserir["Data_Importacao"] = agora_imp
-                        aba_conf.append_rows(df_inserir.values.tolist())
-                        st.success(f"✅ {len(df_inserir)} novos pedidos carregados!")
-                        st.cache_data.clear()
-                        st.rerun()
-                    else:
-                        st.info("ℹ️ Todos os pedidos desse arquivo já estão na planilha.")
+                    st.info("ℹ️ Todos os pedidos de Retira/Balcão desse arquivo já estão na planilha.")
             except Exception as e:
                 st.error(f"Erro ao ler CSV: {e}")
 
