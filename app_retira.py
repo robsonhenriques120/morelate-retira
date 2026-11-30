@@ -103,22 +103,37 @@ def remover_acentos(texto):
 def processar_csv_253(arquivo_csv):
     conteudo_bytes = arquivo_csv.getvalue()
     texto = conteudo_bytes.decode("latin1", errors="ignore")
+    linhas = texto.splitlines()
     
-    df = pd.read_csv(io.StringIO(texto), sep=";", dtype=str)
+    # Localiza automaticamente a linha do cabeçalho ("Requisicao")
+    linha_cabecalho = 0
+    for i, linha in enumerate(linhas[:15]):
+        if "requisi" in remover_acentos(linha).lower():
+            linha_cabecalho = i
+            break
+            
+    separador = ";" if linhas[linha_cabecalho].count(";") >= linhas[linha_cabecalho].count(",") else ","
+    
+    df = pd.read_csv(io.StringIO(texto), sep=separador, skiprows=linha_cabecalho, dtype=str)
     df.columns = [remover_acentos(c).strip().replace('"', '') for c in df.columns]
     
-    # 1. Limpa linhas inválidas
+    # 1. Limpa linhas inválidas ou rodapé
     df = df.dropna(subset=["Requisicao"]).copy()
     df["Requisicao"] = df["Requisicao"].str.strip()
     df = df[df["Requisicao"].str.isdigit()]
     
     # 2. Remove requisições Canceladas
-    df["Status_Limpo"] = df["Status"].fillna("").apply(remover_acentos).str.upper().str.strip()
-    df = df[~df["Status_Limpo"].str.contains("CANCELAD", na=False)].copy()
+    if "Status" in df.columns:
+        df["Status_Limpo"] = df["Status"].fillna("").apply(remover_acentos).str.upper().str.strip()
+        df = df[~df["Status_Limpo"].str.contains("CANCELAD", na=False)].copy()
     
-    # 3. Filtra apenas RETIRA e BALCAO na coluna MotoBoy (que guarda o transportador no relatório 253)
-    df["MotoBoy_Limpo"] = df["MotoBoy"].fillna("").apply(remover_acentos).str.upper().str.strip()
-    df = df[df["MotoBoy_Limpo"].str.contains("RETIRA|BALCAO", na=False)].copy()
+    # 3. Filtra SOMENTE linhas onde MotoBoy está em branco (Balcão e Retira)
+    col_motoboy = next((c for c in df.columns if "motoboy" in c.lower()), None)
+    if not col_motoboy:
+        raise ValueError(f"Coluna 'MotoBoy' não encontrada. Colunas no arquivo: {list(df.columns)}")
+        
+    df["MotoBoy_Limpo"] = df[col_motoboy].fillna("").astype(str).str.strip()
+    df = df[df["MotoBoy_Limpo"].isin(["", "nan", "None", "NULL"])].copy()
     
     if df.empty:
         return pd.DataFrame()
@@ -126,17 +141,17 @@ def processar_csv_253(arquivo_csv):
     # 4. Limpa datas fictícias do Jacsys (00/01/1900)
     def limpar_data(val):
         v = str(val).strip()
-        if not v or v.startswith("00/01/1900") or v.lower() == "nan":
+        if not v or v.startswith("00/01/1900") or v.lower() in ["nan", "none"]:
             return ""
         return v
 
-    df["Fim_Conf_Limpo"] = df["Fim Conf."].apply(limpar_data)
-    df["NFe_Limpa"] = df["NF-e"].fillna("").str.strip().replace("nan", "")
-    df["Data_Limpa"] = df["Data"].fillna("").str.strip().replace("nan", "")
-    df["Cliente_Limpo"] = df["Cliente"].fillna("").str.strip().replace("nan", "")
-    df["Vendedor_Limpo"] = df["Vendedor"].fillna("").str.strip().replace("nan", "")
+    df["Fim_Conf_Limpo"] = df["Fim Conf."].apply(limpar_data) if "Fim Conf." in df.columns else ""
+    df["NFe_Limpa"] = df["NF-e"].fillna("").str.strip().replace(["nan", "None"], "") if "NF-e" in df.columns else ""
+    df["Data_Limpa"] = df["Data"].fillna("").str.strip().replace(["nan", "None"], "") if "Data" in df.columns else ""
+    df["Cliente_Limpo"] = df["Cliente"].fillna("").str.strip().replace(["nan", "None"], "") if "Cliente" in df.columns else ""
+    df["Vendedor_Limpo"] = df["Vendedor"].fillna("").str.strip().replace(["nan", "None"], "") if "Vendedor" in df.columns else ""
 
-    # 5. Agrupa por Requisição (contando quantos itens tem cada pedido)
+    # 5. Agrupa por Requisição (somando a quantidade de itens do pedido)
     agrupado = df.groupby("Requisicao", as_index=False).agg(
         NFe=("NFe_Limpa", "first"),
         Data_Pedido=("Data_Limpa", "first"),
@@ -188,7 +203,7 @@ with st.sidebar:
             try:
                 df_novo = processar_csv_253(arquivo_csv)
                 if df_novo.empty:
-                    st.warning("⚠️ Nenhum pedido ativo de Retira/Balcão encontrado neste arquivo.")
+                    st.warning("⚠️ Nenhum pedido de Retira/Balcão (MotoBoy em branco) encontrado neste arquivo.")
                 else:
                     if not df_conf.empty:
                         df_conf["Requisicao"] = df_conf["Requisicao"].astype(str).str.strip()
@@ -208,7 +223,7 @@ with st.sidebar:
                     ])
                     aba_conf.append_rows(df_final.astype(str).values.tolist())
                     
-                    st.success(f"✅ Painel atualizado com {len(df_novo)} pedidos do relatório!")
+                    st.success(f"✅ Painel atualizado com {len(df_novo)} pedidos de Retira/Balcão!")
                     st.cache_data.clear()
                     st.rerun()
             except Exception as e:
@@ -302,7 +317,8 @@ with tab_baixa:
         if escolha != "Selecione o pedido...":
             parte_req, _, resto = escolha.partition(" - ")
             req_final = parte_req.strip()
-            cliente_final = resto.partition(" (NF:").strip()
+            cliente_final, _, _ = resto.partition(" (NF:")
+            cliente_final = cliente_final.strip()
         else:
             req_final = req_manual.strip()
             cliente_final = "Informado Manualmente"
