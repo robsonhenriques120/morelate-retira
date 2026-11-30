@@ -1,3 +1,4 @@
+
 import streamlit as st
 import gspread
 from google.oauth2.service_account import Credentials
@@ -70,17 +71,18 @@ def conectar_planilha_retira():
     planilha = cliente.open_by_key("1I3V8UxkeQyP1tO7TZIVbQk7HQrxv-FSsz5l3ChCMsV4")
     abas_existentes = [aba.title for aba in planilha.worksheets()]
     
-    if "Retira_Conferidos" not in abas_existentes:
-        aba_conf = planilha.add_worksheet(title="Retira_Conferidos", rows="2000", cols="10")
+    # Aba dedicada ao novo formato (CNS_253_01)
+    if "Retira_Pedidos_253" not in abas_existentes:
+        aba_conf = planilha.add_worksheet(title="Retira_Pedidos_253", rows="3000", cols="12")
         aba_conf.append_row([
-            "Requisicao", "Dt_Cadastro", "Cliente", "Transportador", 
-            "Valor", "Conferente", "Fim_Conferencia", "Data_Importacao"
+            "Requisicao", "NFe", "Data_Pedido", "Cliente", "Vendedor", 
+            "Qtd_Itens", "Status_Estoque", "Fim_Conferencia", "Data_Importacao"
         ])
     else:
-        aba_conf = planilha.worksheet("Retira_Conferidos")
+        aba_conf = planilha.worksheet("Retira_Pedidos_253")
         
     if "Retira_Baixas" not in abas_existentes:
-        aba_baixas = planilha.add_worksheet(title="Retira_Baixas", rows="2000", cols="6")
+        aba_baixas = planilha.add_worksheet(title="Retira_Baixas", rows="3000", cols="6")
         aba_baixas.append_row([
             "Data_Hora_Retirada", "Requisicao", "Cliente", 
             "Retirado_Por", "Conferente_Balcao", "Observacao"
@@ -99,40 +101,67 @@ def carregar_dados(_aba_conf, _aba_baixas):
 def remover_acentos(texto):
     return ''.join(c for c in unicodedata.normalize('NFD', str(texto)) if unicodedata.category(c) != 'Mn')
 
-def processar_csv_jacsys(arquivo_csv):
+def processar_csv_253(arquivo_csv):
     conteudo_bytes = arquivo_csv.getvalue()
     texto = conteudo_bytes.decode("latin1", errors="ignore")
     
     df = pd.read_csv(io.StringIO(texto), sep=";", dtype=str)
     df.columns = [remover_acentos(c).strip().replace('"', '') for c in df.columns]
     
-    # Remove linhas vazias e a linha de total do rodapé
+    # 1. Limpa linhas inválidas
     df = df.dropna(subset=["Requisicao"]).copy()
     df["Requisicao"] = df["Requisicao"].str.strip()
     df = df[df["Requisicao"].str.isdigit()]
     
-    # Filtra EXCLUSIVAMENTE RETIRA e BALCAO (descarta carros e motoboy próprio)
-    df["Transp_Limpo"] = df["Transportador"].fillna("").apply(remover_acentos).str.upper().str.strip()
-    df = df[df["Transp_Limpo"].str.contains("RETIRA|BALCAO", na=False)].copy()
+    # 2. Remove requisições Canceladas
+    df["Status_Limpo"] = df["Status"].fillna("").apply(remover_acentos).str.upper().str.strip()
+    df = df[~df["Status_Limpo"].str.contains("CANCELAD", na=False)].copy()
     
-    # Remove duplicidades geradas por vários separadores de piso
-    df = df.drop_duplicates(subset=["Requisicao"], keep="first")
+    # 3. Filtra apenas Balcão/Retira (onde MotoBoy/Motorista está vazio)
+    df["MotoBoy_Limpo"] = df["MotoBoy"].fillna("").str.strip()
+    df = df[df["MotoBoy_Limpo"] == ""].copy()
     
-    return pd.DataFrame({
-        "Requisicao": df["Requisicao"],
-        "Dt_Cadastro": df["Dt.Cadastro"].fillna("").str.strip(),
-        "Cliente": df["Cliente"].fillna("").str.strip(),
-        "Transportador": df["Transportador"].fillna("").str.strip(),
-        "Valor": df["Total"].fillna("0,00").str.strip(),
-        "Conferente": df["Conferente"].fillna("").str.strip(),
-        "Fim_Conferencia": df["Fim Conf."].fillna("").str.strip()
-    })
+    if df.empty:
+        return pd.DataFrame()
+
+    # 4. Limpa datas fictícias do Jacsys (00/01/1900)
+    def limpar_data(val):
+        v = str(val).strip()
+        if not v or v.startswith("00/01/1900") or v.lower() == "nan":
+            return ""
+        return v
+
+    df["Fim_Conf_Limpo"] = df["Fim Conf."].apply(limpar_data)
+    df["NFe_Limpa"] = df["NF-e"].fillna("").str.strip().replace("nan", "")
+    df["Data_Limpa"] = df["Data"].fillna("").str.strip().replace("nan", "")
+    df["Cliente_Limpo"] = df["Cliente"].fillna("").str.strip().replace("nan", "")
+    df["Vendedor_Limpo"] = df["Vendedor"].fillna("").str.strip().replace("nan", "")
+
+    # 5. Agrupa por Requisição (contando quantos itens tem cada pedido)
+    agrupado = df.groupby("Requisicao", as_index=False).agg(
+        NFe=("NFe_Limpa", "first"),
+        Data_Pedido=("Data_Limpa", "first"),
+        Cliente=("Cliente_Limpo", "first"),
+        Vendedor=("Vendedor_Limpo", "first"),
+        Qtd_Itens=("Requisicao", "count"),
+        Fim_Conferencia=("Fim_Conf_Limpo", "max")
+    )
+    
+    agrupado["Qtd_Itens"] = agrupado["Qtd_Itens"].astype(str)
+    agrupado["Status_Estoque"] = agrupado["Fim_Conferencia"].apply(
+        lambda x: "PRONTO" if x != "" else "EM SEPARACAO"
+    )
+    
+    return agrupado[[
+        "Requisicao", "NFe", "Data_Pedido", "Cliente", "Vendedor", 
+        "Qtd_Itens", "Status_Estoque", "Fim_Conferencia"
+    ]]
 
 # --- CABEÇALHO ---
 st.markdown("""
     <div class="header-card">
         <p class="header-title">🏪 Controle de Retira & Balcão</p>
-        <p class="header-subtitle">Painel de Pedidos Prontos e Comprovante de Retirada</p>
+        <p class="header-subtitle">Painel de Pedidos Prontos, Separação e Comprovante de Retirada</p>
     </div>
 """, unsafe_allow_html=True)
 
@@ -142,31 +171,48 @@ df_conf, df_baixas = carregar_dados(aba_conf, aba_baixas)
 if not df_conf.empty:
     df_conf["Requisicao"] = df_conf["Requisicao"].astype(str).str.strip()
     reqs_baixadas = set(df_baixas["Requisicao"].astype(str).str.strip()) if not df_baixas.empty else set()
-    df_pendentes = df_conf[~df_conf["Requisicao"].isin(reqs_baixadas)].iloc[::-1].copy()
+    df_ativos = df_conf[~df_conf["Requisicao"].isin(reqs_baixadas)].iloc[::-1].copy()
+    
+    df_prontos = df_ativos[df_ativos["Status_Estoque"] == "PRONTO"].copy()
+    df_separacao = df_ativos[df_ativos["Status_Estoque"] != "PRONTO"].copy()
 else:
-    df_pendentes = pd.DataFrame()
+    df_prontos = pd.DataFrame()
+    df_separacao = pd.DataFrame()
 
-# --- BARRA LATERAL (UPLOAD JACSYS) ---
+# --- BARRA LATERAL (UPLOAD JACSYS 253) ---
 with st.sidebar:
-    st.header("📥 Alimentar Pedidos (Jacsys)")
-    arquivo_csv = st.file_uploader("Selecione o CSV (CNS_251_01):", type=["csv"])
+    st.header("📥 Alimentar Pedidos (CNS_253)")
+    arquivo_csv = st.file_uploader("Selecione o CSV (CNS_253_01):", type=["csv"])
     
     if arquivo_csv is not None:
         if st.button("🚀 Carregar Planilha no Painel", use_container_width=True):
             try:
-                df_novo = processar_csv_jacsys(arquivo_csv)
-                reqs_existentes = set(df_conf["Requisicao"].astype(str).str.strip()) if not df_conf.empty else set()
-                df_inserir = df_novo[~df_novo["Requisicao"].isin(reqs_existentes)].copy()
-                
-                if not df_inserir.empty:
+                df_novo = processar_csv_253(arquivo_csv)
+                if df_novo.empty:
+                    st.warning("⚠️ Nenhum pedido ativo de Retira/Balcão encontrado neste arquivo.")
+                else:
+                    # Atualiza status de pedidos que estavam em separação e agora ficaram prontos
+                    if not df_conf.empty:
+                        df_conf["Requisicao"] = df_conf["Requisicao"].astype(str).str.strip()
+                        novas_reqs = set(df_novo["Requisicao"])
+                        df_mantidos = df_conf[~df_conf["Requisicao"].isin(novas_reqs)].copy()
+                    else:
+                        df_mantidos = pd.DataFrame()
+
                     agora_imp = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
-                    df_inserir["Data_Importacao"] = agora_imp
-                    aba_conf.append_rows(df_inserir.values.tolist())
-                    st.success(f"✅ {len(df_inserir)} novos pedidos carregados!")
+                    df_novo["Data_Importacao"] = agora_imp
+                    
+                    df_final = pd.concat([df_mantidos, df_novo], ignore_index=True)
+                    aba_conf.clear()
+                    aba_conf.append_row([
+                        "Requisicao", "NFe", "Data_Pedido", "Cliente", "Vendedor", 
+                        "Qtd_Itens", "Status_Estoque", "Fim_Conferencia", "Data_Importacao"
+                    ])
+                    aba_conf.append_rows(df_final.astype(str).values.tolist())
+                    
+                    st.success(f"✅ Painel atualizado com {len(df_novo)} pedidos do relatório!")
                     st.cache_data.clear()
                     st.rerun()
-                else:
-                    st.info("ℹ️ Todos os pedidos de Retira/Balcão desse arquivo já estão na planilha.")
             except Exception as e:
                 st.error(f"Erro ao ler CSV: {e}")
 
@@ -177,45 +223,72 @@ with st.sidebar:
 
 # --- ABAS DA OPERAÇÃO ---
 tab_painel, tab_baixa, tab_historico = st.tabs([
-    "🟢 Prontos para Retirar", 
+    "🟢 Painel do Balcão", 
     "✅ Registrar Retirada (Balcão)", 
     "📋 Histórico de Retiradas"
 ])
 
 with tab_painel:
-    col_m1, col_m2, col_b = st.columns(3)
+    col_m1, col_m2, col_m3, col_b = st.columns(4)
     with col_m1:
-        st.metric("📦 Pedidos Prontos Aguardando Cliente", len(df_pendentes))
+        st.metric("🟢 Prontos para Retirar", len(df_prontos))
     with col_m2:
+        st.metric("🟡 Em Separação no Estoque", len(df_separacao))
+    with col_m3:
         st.metric("✅ Retiradas Concluídas", len(df_baixas))
     with col_b:
         if st.button("🔄 Atualizar Tela"):
             st.cache_data.clear()
             st.rerun()
 
-    if not df_pendentes.empty:
-        busca = st.text_input("🔍 Buscar por Número da Requisição ou Nome do Cliente:")
-        df_exibir = df_pendentes.copy()
+    busca = st.text_input("🔍 Buscar por Requisição, NF-e, Cliente ou Vendedor:")
+
+    st.subheader("🟢 Prontos para Retirar (Conferidos)")
+    if not df_prontos.empty:
+        df_exibir_p = df_prontos.copy()
         if busca:
-            df_exibir = df_exibir[
-                df_exibir["Requisicao"].str.contains(busca, case=False, na=False) |
-                df_exibir["Cliente"].str.contains(busca, case=False, na=False)
-            ]
+            filtro = (
+                df_exibir_p["Requisicao"].astype(str).str.contains(busca, case=False, na=False) |
+                df_exibir_p["NFe"].astype(str).str.contains(busca, case=False, na=False) |
+                df_exibir_p["Cliente"].astype(str).str.contains(busca, case=False, na=False) |
+                df_exibir_p["Vendedor"].astype(str).str.contains(busca, case=False, na=False)
+            )
+            df_exibir_p = df_exibir_p[filtro]
         st.dataframe(
-            df_exibir[["Requisicao", "Dt_Cadastro", "Cliente", "Transportador", "Conferente", "Fim_Conferencia", "Valor"]],
+            df_exibir_p[["Requisicao", "NFe", "Data_Pedido", "Cliente", "Vendedor", "Qtd_Itens", "Fim_Conferencia"]],
             use_container_width=True,
             hide_index=True
         )
     else:
-        st.info("Nenhum pedido conferido aguardando retirada. Use o menu à esquerda para carregar o CSV do Jacsys.")
+        st.info("Nenhum pedido pronto aguardando retirada no momento.")
+
+    st.divider()
+    st.subheader("🟡 Em Separação / Conferência no Estoque")
+    if not df_separacao.empty:
+        df_exibir_s = df_separacao.copy()
+        if busca:
+            filtro_s = (
+                df_exibir_s["Requisicao"].astype(str).str.contains(busca, case=False, na=False) |
+                df_exibir_s["NFe"].astype(str).str.contains(busca, case=False, na=False) |
+                df_exibir_s["Cliente"].astype(str).str.contains(busca, case=False, na=False) |
+                df_exibir_s["Vendedor"].astype(str).str.contains(busca, case=False, na=False)
+            )
+            df_exibir_s = df_exibir_s[filtro_s]
+        st.dataframe(
+            df_exibir_s[["Requisicao", "NFe", "Data_Pedido", "Cliente", "Vendedor", "Qtd_Itens"]],
+            use_container_width=True,
+            hide_index=True
+        )
+    else:
+        st.info("Nenhum pedido em separação no momento.")
 
 with tab_baixa:
     if "enviando_retira" not in st.session_state:
         st.session_state.enviando_retira = False
 
-    if not df_pendentes.empty:
+    if not df_prontos.empty:
         opcoes_req = ["Selecione o pedido..."] + [
-            f"{row['Requisicao']} - {row['Cliente']}" for _, row in df_pendentes.iterrows()
+            f"{row['Requisicao']} - {row['Cliente']} (NF: {row['NFe']})" for _, row in df_prontos.iterrows()
         ]
         escolha = st.selectbox("📋 Selecione a Requisição Pronta:", opcoes_req)
         req_manual = ""
@@ -229,9 +302,9 @@ with tab_baixa:
 
     if st.button("✅ Confirmar Entrega ao Cliente", use_container_width=True, disabled=st.session_state.enviando_retira):
         if escolha != "Selecione o pedido...":
-            parte_req, _, parte_cli = escolha.partition(" - ")
+            parte_req, _, resto = escolha.partition(" - ")
             req_final = parte_req.strip()
-            cliente_final = parte_cli.strip()
+            cliente_final = resto.partition(" (NF:")[0].strip()
         else:
             req_final = req_manual.strip()
             cliente_final = "Informado Manualmente"
