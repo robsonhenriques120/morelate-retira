@@ -33,49 +33,53 @@ def verificar_senha():
 
 verificar_senha()
 
-# --- 2. VISUAL ---
+# --- 2. IDENTIDADE VISUAL ---
 st.markdown("""
     <style>
     .header-card {
         background-color: #0B6E31;
-        padding: 16px;
+        padding: 18px 15px 14px 15px;
         border-radius: 12px;
         text-align: center;
         margin-bottom: 20px;
+        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
     }
-    .header-title { color: #FFFFFF; font-size: 24px; font-weight: 700; margin: 0; }
+    .header-title { color: #FFFFFF; font-size: 26px; font-weight: 700; margin: 0; }
     .header-subtitle { color: #D9F2E2; font-size: 14px; margin-top: 4px; }
     div.stButton > button:first-child {
         background-color: #0B6E31;
         color: white;
+        font-size: 16px;
         font-weight: bold;
-        border-radius: 8px;
+        border-radius: 10px;
+        padding: 10px 20px;
         border: none;
     }
+    div.stButton > button:first-child:hover { background-color: #085224; color: white; }
     </style>
 """, unsafe_allow_html=True)
 
 # --- 3. CONEXÃO GOOGLE SHEETS ---
 @st.cache_resource
-def conectar_google_sheets():
+def conectar_planilha_retira():
     escopos = gspread.auth.DEFAULT_SCOPES
     credenciais_dict = dict(st.secrets["connections"]["gsheets"])
     creds = Credentials.from_service_account_info(credenciais_dict, scopes=escopos)
     cliente = gspread.authorize(creds)
     
     planilha = cliente.open_by_key("1I3V8UxkeQyP1tO7TZIVbQk7HQrxv-FSsz5l3ChCMsV4")
-    abas = [a.title for a in planilha.worksheets()]
+    abas_existentes = [aba.title for aba in planilha.worksheets()]
     
-    if "Retira_253" not in abas:
-        aba_pedidos = planilha.add_worksheet(title="Retira_253", rows="3000", cols="10")
-        aba_pedidos.append_row([
-            "Requisicao", "NFe", "Data", "Cliente", "Vendedor", 
-            "Qtd_Itens", "Status", "Fim_Conferencia", "Atualizado_Em"
+    if "Retira_Conferidos" not in abas_existentes:
+        aba_conf = planilha.add_worksheet(title="Retira_Conferidos", rows="3000", cols="10")
+        aba_conf.append_row([
+            "Requisicao", "Dt_Cadastro", "Cliente", "Transportador", 
+            "Valor", "Conferente", "Fim_Conferencia", "Data_Importacao"
         ])
     else:
-        aba_pedidos = planilha.worksheet("Retira_253")
+        aba_conf = planilha.worksheet("Retira_Conferidos")
         
-    if "Retira_Baixas" not in abas:
+    if "Retira_Baixas" not in abas_existentes:
         aba_baixas = planilha.add_worksheet(title="Retira_Baixas", rows="3000", cols="6")
         aba_baixas.append_row([
             "Data_Hora_Retirada", "Requisicao", "Cliente", 
@@ -84,187 +88,176 @@ def conectar_google_sheets():
     else:
         aba_baixas = planilha.worksheet("Retira_Baixas")
         
-    return aba_pedidos, aba_baixas
+    return aba_conf, aba_baixas
 
-@st.cache_data(ttl=15)
-def ler_abas(_aba_pedidos, _aba_baixas):
-    return pd.DataFrame(_aba_pedidos.get_all_records()), pd.DataFrame(_aba_baixas.get_all_records())
+@st.cache_data(ttl=20)
+def carregar_dados(_aba_conf, _aba_baixas):
+    df_c = pd.DataFrame(_aba_conf.get_all_records())
+    df_b = pd.DataFrame(_aba_baixas.get_all_records())
+    return df_c, df_b
 
-def sem_acento(txt):
-    return ''.join(c for c in unicodedata.normalize('NFD', str(txt)) if unicodedata.category(c) != 'Mn')
+def remover_acentos(texto):
+    return ''.join(c for c in unicodedata.normalize('NFD', str(texto)) if unicodedata.category(c) != 'Mn')
 
-# --- 4. LEITURA DO ARQUIVO CNS_253_01 ---
-def ler_csv_253(arquivo):
-    texto = arquivo.getvalue().decode("latin1", errors="ignore")
-    linhas = texto.splitlines()
+# --- 4. LEITURA DO ARQUIVO CNS_251_01 ---
+def processar_csv_251(arquivo_csv):
+    texto = arquivo_csv.getvalue().decode("latin1", errors="ignore")
+    df = pd.read_csv(io.StringIO(texto), sep=";", dtype=str)
+    df.columns = [remover_acentos(c).strip().replace('"', '') for c in df.columns]
     
-    # Acha a linha exata onde está o cabeçalho (contém Requisicao e Cliente)
-    idx_header = None
-    for i, linha in enumerate(linhas[:25]):
-        l_norm = sem_acento(linha).lower()
-        if "requisi" in l_norm and "cliente" in l_norm:
-            idx_header = i
-            break
-            
-    if idx_header is None:
-        raise ValueError("Não encontrei a linha de cabeçalho com 'Requisição' e 'Cliente' neste arquivo.")
-
-    sep = ";" if linhas[idx_header].count(";") >= linhas[idx_header].count(",") else ","
-    df = pd.read_csv(io.StringIO(texto), sep=sep, skiprows=idx_header, dtype=str)
-    df.columns = [sem_acento(c).strip().replace('"', '') for c in df.columns]
-
-    # Filtra linhas válidas com número de Requisição
     df = df.dropna(subset=["Requisicao"]).copy()
     df["Requisicao"] = df["Requisicao"].str.strip()
     df = df[df["Requisicao"].str.isdigit()]
-
-    # Remove Canceladas
-    if "Status" in df.columns:
-        df = df[~df["Status"].fillna("").apply(sem_acento).str.upper().str.contains("CANCELAD")].copy()
-
-    # Filtra apenas Retira/Balcão (coluna MotoBoy vazia)
-    if "MotoBoy" in df.columns:
-        mb = df["MotoBoy"].fillna("").str.strip()
-        df = df[mb.isin(["", "nan", "None"])].copy()
-
-    if df.empty:
-        return pd.DataFrame()
-
-    def limpar_dt(v):
-        s = str(v).strip()
-        return "" if (not s or s.startswith("00/01/1900") or s.lower() == "nan") else s
-
-    df["Fim_Conf"] = df["Fim Conf."].apply(limpar_dt) if "Fim Conf." in df.columns else ""
-    df["NFe_Limpa"] = df["NF-e"].fillna("").str.strip().replace("nan", "") if "NF-e" in df.columns else ""
-    df["Data_Limpa"] = df["Data"].fillna("").str.strip().replace("nan", "") if "Data" in df.columns else ""
-    df["Cliente_Limpo"] = df["Cliente"].fillna("").str.strip().replace("nan", "") if "Cliente" in df.columns else ""
-    df["Vend_Limpo"] = df["Vendedor"].fillna("").str.strip().replace("nan", "") if "Vendedor" in df.columns else ""
-
-    # Agrupa itens da mesma requisição
-    resumo = df.groupby("Requisicao", as_index=False).agg(
-        NFe=("NFe_Limpa", "first"),
-        Data=("Data_Limpa", "first"),
-        Cliente=("Cliente_Limpo", "first"),
-        Vendedor=("Vend_Limpo", "first"),
-        Qtd_Itens=("Requisicao", "count"),
-        Fim_Conferencia=("Fim_Conf", "max")
-    )
-    resumo["Qtd_Itens"] = resumo["Qtd_Itens"].astype(str)
-    resumo["Status"] = resumo["Fim_Conferencia"].apply(lambda x: "🟢 PRONTO" if x != "" else "🟡 EM SEPARAÇÃO")
     
-    return resumo[["Requisicao", "NFe", "Data", "Cliente", "Vendedor", "Qtd_Itens", "Status", "Fim_Conferencia"]]
+    # Filtra EXCLUSIVAMENTE RETIRA e BALCAO
+    df["Transp_Limpo"] = df["Transportador"].fillna("").apply(remover_acentos).str.upper().str.strip()
+    df = df[df["Transp_Limpo"].str.contains("RETIRA|BALCAO", na=False)].copy()
+    df = df.drop_duplicates(subset=["Requisicao"], keep="first")
+    
+    return pd.DataFrame({
+        "Requisicao": df["Requisicao"],
+        "Dt_Cadastro": df["Dt.Cadastro"].fillna("").str.strip(),
+        "Cliente": df["Cliente"].fillna("").str.strip(),
+        "Transportador": df["Transportador"].fillna("").str.strip(),
+        "Valor": df["Total"].fillna("0,00").str.strip(),
+        "Conferente": df["Conferente"].fillna("").str.strip(),
+        "Fim_Conferencia": df["Fim Conf."].fillna("").str.strip()
+    })
 
 # --- 5. INTERFACE ---
 st.markdown("""
     <div class="header-card">
-        <p class="header-title">🏪 Controle de Retira & Balcão - Morelate</p>
-        <p class="header-subtitle">Acompanhamento de Pedidos e Registro de Retirada</p>
+        <p class="header-title">🏪 Controle de Retira & Balcão</p>
+        <p class="header-subtitle">Painel de Pedidos Prontos e Comprovante de Retirada</p>
     </div>
 """, unsafe_allow_html=True)
 
-aba_pedidos, aba_baixas = conectar_google_sheets()
-df_pedidos, df_baixas = ler_abas(aba_pedidos, aba_baixas)
+aba_conf, aba_baixas = conectar_planilha_retira()
+df_conf, df_baixas = carregar_dados(aba_conf, aba_baixas)
 
-if not df_pedidos.empty:
-    df_pedidos["Requisicao"] = df_pedidos["Requisicao"].astype(str).str.strip()
-    baixadas = set(df_baixas["Requisicao"].astype(str).str.strip()) if not df_baixas.empty else set()
-    df_pendentes = df_pedidos[~df_pedidos["Requisicao"].isin(baixadas)].iloc[::-1].copy()
+if not df_conf.empty:
+    df_conf["Requisicao"] = df_conf["Requisicao"].astype(str).str.strip()
+    reqs_baixadas = set(df_baixas["Requisicao"].astype(str).str.strip()) if not df_baixas.empty else set()
+    df_pendentes = df_conf[~df_conf["Requisicao"].isin(reqs_baixadas)].iloc[::-1].copy()
 else:
-    df_pendentes = pd.DataFrame(columns=["Status", "Requisicao", "NFe", "Data", "Cliente", "Vendedor", "Qtd_Itens", "Fim_Conferencia"])
+    df_pendentes = pd.DataFrame(columns=[
+        "Requisicao", "Dt_Cadastro", "Cliente", "Transportador", 
+        "Valor", "Conferente", "Fim_Conferencia", "Data_Importacao"
+    ])
 
-# Barra Lateral: Upload
+# --- BARRA LATERAL ---
 with st.sidebar:
-    st.header("📥 Atualizar Pedidos")
-    arquivo = st.file_uploader("Suba o CSV (CNS_253_01):", type=["csv"])
-    if arquivo is not None:
-        if st.button("🚀 Carregar no Painel", use_container_width=True):
+    st.header("📥 Alimentar Pedidos (CNS_251)")
+    arquivo_csv = st.file_uploader("Selecione o CSV (CNS_251_01):", type=["csv"])
+    
+    if arquivo_csv is not None:
+        if st.button("🚀 Carregar Planilha no Painel", use_container_width=True):
             try:
-                df_novo = ler_csv_253(arquivo)
-                if df_novo.empty:
-                    st.warning("⚠️ Nenhum pedido de Retira/Balcão encontrado neste arquivo.")
-                else:
-                    if not df_pedidos.empty:
-                        mantidos = df_pedidos[~df_pedidos["Requisicao"].isin(set(df_novo["Requisicao"]))].copy()
-                    else:
-                        mantidos = pd.DataFrame()
-                    
-                    df_novo["Atualizado_Em"] = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M")
-                    df_final = pd.concat([mantidos, df_novo], ignore_index=True)
-                    
-                    aba_pedidos.clear()
-                    aba_pedidos.append_row(["Requisicao", "NFe", "Data", "Cliente", "Vendedor", "Qtd_Itens", "Status", "Fim_Conferencia", "Atualizado_Em"])
-                    aba_pedidos.append_rows(df_final.astype(str).values.tolist())
-                    
-                    st.success(f"✅ {len(df_novo)} pedidos atualizados!")
+                df_novo = processar_csv_251(arquivo_csv)
+                reqs_existentes = set(df_conf["Requisicao"].astype(str).str.strip()) if not df_conf.empty else set()
+                df_inserir = df_novo[~df_novo["Requisicao"].isin(reqs_existentes)].copy()
+                
+                if not df_inserir.empty:
+                    agora_imp = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
+                    df_inserir["Data_Importacao"] = agora_imp
+                    aba_conf.append_rows(df_inserir.values.tolist())
+                    st.success(f"✅ {len(df_inserir)} novos pedidos carregados!")
                     st.cache_data.clear()
                     st.rerun()
+                else:
+                    st.info("ℹ️ Todos os pedidos de Retira/Balcão desse arquivo já estão na planilha.")
             except Exception as e:
-                st.error(f"Erro ao ler arquivo: {e}")
+                st.error(f"Erro ao ler CSV: {e}")
 
     st.divider()
-    if st.button("🔒 Sair"):
+    if st.button("🔒 Sair / Bloquear Tela"):
         st.session_state.autenticado = False
         st.rerun()
 
-# Abas
-aba1, aba2, aba3 = st.tabs(["📦 Pedidos no Balcão", "✅ Registrar Retirada", "📋 Histórico"])
+# --- ABAS DA OPERAÇÃO ---
+tab_painel, tab_baixa, tab_historico = st.tabs([
+    "🟢 Prontos para Retirar", 
+    "✅ Registrar Retirada (Balcão)", 
+    "📋 Histórico de Retiradas"
+])
 
-with aba1:
-    c1, c2, c3 = st.columns(3)
-    c1.metric("📦 Aguardando Retirada", len(df_pendentes))
-    c2.metric("✅ Retirados", len(df_baixas))
-    if c3.button("🔄 Atualizar Tela"):
-        st.cache_data.clear()
-        st.rerun()
+with tab_painel:
+    col_m1, col_m2, col_b = st.columns(3)
+    with col_m1:
+        st.metric("📦 Pedidos Aguardando Retirada", len(df_pendentes))
+    with col_m2:
+        st.metric("✅ Retiradas Concluídas", len(df_baixas))
+    with col_b:
+        if st.button("🔄 Atualizar Tela"):
+            st.cache_data.clear()
+            st.rerun()
 
-    busca = st.text_input("🔍 Buscar por Requisição, NF-e, Cliente ou Vendedor:")
-    df_tela = df_pendentes.copy()
-    if busca and not df_tela.empty:
-        mask = (
-            df_tela["Requisicao"].astype(str).str.contains(busca, case=False, na=False) |
-            df_tela["NFe"].astype(str).str.contains(busca, case=False, na=False) |
-            df_tela["Cliente"].astype(str).str.contains(busca, case=False, na=False) |
-            df_tela["Vendedor"].astype(str).str.contains(busca, case=False, na=False)
-        )
-        df_tela = df_tela[mask]
-
+    busca = st.text_input("🔍 Buscar por Número da Requisição ou Nome do Cliente:")
+    df_exibir = df_pendentes.copy()
+    if busca and not df_exibir.empty:
+        df_exibir = df_exibir[
+            df_exibir["Requisicao"].str.contains(busca, case=False, na=False) |
+            df_exibir["Cliente"].str.contains(busca, case=False, na=False)
+        ]
+    
     st.dataframe(
-        df_tela[["Status", "Requisicao", "NFe", "Data", "Cliente", "Vendedor", "Qtd_Itens", "Fim_Conferencia"]],
+        df_exibir[["Requisicao", "Dt_Cadastro", "Cliente", "Transportador", "Conferente", "Fim_Conferencia", "Valor"]],
         use_container_width=True,
         hide_index=True
     )
 
-with aba2:
+with tab_baixa:
+    if "enviando_retira" not in st.session_state:
+        st.session_state.enviando_retira = False
+
     if not df_pendentes.empty:
-        lista = ["Selecione..."] + [f"{r['Requisicao']} - {r['Cliente']} (NF: {r['NFe']})" for _, r in df_pendentes.iterrows()]
-        sel = st.selectbox("📋 Selecione o Pedido:", lista)
-        req_dig = ""
+        opcoes_req = ["Selecione o pedido..."] + [
+            f"{row['Requisicao']} - {row['Cliente']}" for _, row in df_pendentes.iterrows()
+        ]
+        escolha = st.selectbox("📋 Selecione a Requisição Pronta:", opcoes_req)
+        req_manual = ""
     else:
-        sel = "Selecione..."
-        req_dig = st.text_input("📋 Número da Requisição:")
+        escolha = "Selecione o pedido..."
+        req_manual = st.text_input("📋 Digite o Número da Requisição:")
 
-    quem = st.text_input("👤 Quem retirou (Nome / CPF / Placa):")
-    conf = st.text_input("🏷️ Conferente do Balcão:")
-    obs = st.text_area("📝 Observação (opcional):")
+    retirado_por = st.text_input("👤 Nome / CPF / Placa de quem retirou:", placeholder="Ex: João Silva - CPF 123.456... ou Placa ABC-1234")
+    conferente_balcao = st.text_input("🏷️ Conferente que entregou no balcão:", placeholder="Seu nome")
+    obs_retira = st.text_area("📝 Observações (opcional):")
 
-    if st.button("✅ Confirmar Retirada", use_container_width=True):
-        if sel != "Selecione...":
-            req_ok, _, resto = sel.partition(" - ")
-            cli_ok, _, _ = resto.partition(" (NF:")
+    if st.button("✅ Confirmar Entrega ao Cliente", use_container_width=True, disabled=st.session_state.enviando_retira):
+        if escolha != "Selecione o pedido...":
+            parte_req, _, parte_cli = escolha.partition(" - ")
+            req_final = parte_req.strip()
+            cliente_final = parte_cli.strip()
         else:
-            req_ok = req_dig.strip()
-            cli_ok = "Manual"
+            req_final = req_manual.strip()
+            cliente_final = "Informado Manualmente"
 
-        if not req_ok or not quem.strip() or not conf.strip():
-            st.error("❌ Preencha o pedido, quem retirou e o conferente.")
+        if not req_final or not retirado_por.strip() or not conferente_balcao.strip():
+            st.error("❌ Preencha a Requisição, quem retirou e o nome do conferente.")
         else:
-            agora = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
-            aba_baixas.append_row([agora, req_ok.strip(), cli_ok.strip(), quem.strip(), conf.strip(), obs.strip()])
-            st.success(f"✅ Baixa da requisição {req_ok.strip()} registrada!")
-            st.cache_data.clear()
-            st.rerun()
+            st.session_state.enviando_retira = True
+            try:
+                with st.spinner("Registrando retirada..."):
+                    todas_baixas = aba_baixas.get_all_records()
+                    reqs_ja_baixadas = [str(linha.get("Requisicao", "")).strip() for linha in todas_baixas]
+                    if req_final in reqs_ja_baixadas:
+                        st.warning(f"⚠️ A Requisição {req_final} já foi baixada anteriormente!")
+                    else:
+                        agora = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
+                        aba_baixas.append_row([
+                            agora, req_final, cliente_final, 
+                            retirado_por.strip(), conferente_balcao.strip(), obs_retira.strip()
+                        ])
+                        st.success(f"✅ Retirada da Requisição {req_final} registrada com sucesso!")
+                        st.cache_data.clear()
+                        st.rerun()
+            except Exception as e:
+                st.error(f"Erro ao salvar no Google Sheets: {e}")
+            finally:
+                st.session_state.enviando_retira = False
 
-with aba3:
+with tab_historico:
     if not df_baixas.empty:
         st.dataframe(df_baixas.iloc[::-1], use_container_width=True, hide_index=True)
     else:
