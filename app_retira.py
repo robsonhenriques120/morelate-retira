@@ -1,4 +1,5 @@
 
+
 import streamlit as st
 import gspread
 from google.oauth2.service_account import Credentials
@@ -88,6 +89,9 @@ def conectar_planilha_retira():
         aba_baixas = planilha.worksheet("Retira_Baixas")
         
     return aba_conf, aba_baixas
+
+# Bloco 2
+
 def obter_serie_coluna(df, palavras_chave, padrao="-"):
     for col in df.columns:
         col_limpa = str(col).lower().replace(".", "").replace(" ", "").replace("º", "").replace("°", "")
@@ -156,8 +160,14 @@ st.markdown("""
 
 try:
     aba_conf, aba_baixas = conectar_planilha_retira()
-    dados_conf = aba_conf.get_all_records()
-    dados_baixas = aba_baixas.get_all_records()
+
+    vals_conf = aba_conf.get_all_values()
+    dados_conf = [dict(zip(vals_conf[0], r)) for r in vals_conf[1:]] if len(vals_conf) > 1 else []
+    vals_baixas = aba_baixas.get_all_values()
+    dados_baixas = [dict(zip(vals_baixas[0], r)) for r in vals_baixas[1:]] if len(vals_baixas) > 1 else []
+
+
+
 except Exception as e:
     st.cache_resource.clear()
     st.error(f"Conexão interrompida. Clique no botão abaixo para reconectar. Detalhe: {e}")
